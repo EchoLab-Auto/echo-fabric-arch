@@ -84,6 +84,14 @@ struct RawEntry {
     /// 子进程资源限额（可选；见 [`ModuleLimits`]）。
     #[serde(default)]
     limits: Option<ModuleLimits>,
+    /// unix socket 路径（`kind = "socket"` 必填）。
+    #[serde(default)]
+    socket: Option<String>,
+    /// 握手总超时（毫秒）。缺省用宿主的默认值（5 秒）。
+    ///
+    /// 只覆盖"Hello → Ready"这一段，不改变模块运行期的任何超时。
+    #[serde(default)]
+    handshake_timeout_ms: Option<u64>,
 }
 
 fn default_enabled() -> bool {
@@ -112,6 +120,13 @@ impl RawEntry {
                 .config
                 .map(toml_to_json)
                 .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+            // 0 = 显式"用默认"（与未写等价）：不把 0 变成"立刻超时"。
+            handshake_timeout_ms: self.handshake_timeout_ms.filter(|ms| *ms > 0),
+            // 空白路径等价于没写：让校验给出一句话，而不是留下一个空串。
+            socket: self
+                .socket
+                .map(|socket| socket.trim().to_string())
+                .filter(|socket| !socket.is_empty()),
             layer,
             layer_source: source.to_owned(),
             // 全空（`[module.limits]` 写了空表）= 不限制，与未写等价。
@@ -290,6 +305,21 @@ fn validate(entries: &[ModuleEntry]) -> Result<(), LoadError> {
         // `command` 对两种"外部产物"都是必须的：stdio 是可执行文件路径，
         // dylib 是 `.so` 路径。缺了都起不来，所以在装载期就点名，而不是等到
         // 宿主启动时才报一个"找不到空路径"。
+        // socket 形态反过来：`command` 可选（不填 = 只连已在运行的进程），
+        // 但 `socket` 必填——没有它就没有可连的地址。
+        if entry.kind == EntryKind::Socket
+            && !entry
+                .socket
+                .as_deref()
+                .is_some_and(|socket| !socket.trim().is_empty())
+        {
+            return Err(LoadError::Validation {
+                message: format!(
+                    "module `{}` (kind = \"socket\") requires a non-empty `socket` path",
+                    entry.id
+                ),
+            });
+        }
         if matches!(entry.kind, EntryKind::Stdio | EntryKind::Dylib) {
             let has_command = entry
                 .command

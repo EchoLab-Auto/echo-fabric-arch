@@ -160,38 +160,65 @@ impl StdioTransport {
 
     /// 组装 spawn 命令（管道 stdio / 最小环境 / 进程组 / 工作目录）。
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.program);
-        cmd.args(&self.args)
-            .stdin(Stdio::piped())
+        let mut cmd = module_command(
+            &self.program,
+            &self.args,
+            &self.env,
+            self.cwd.as_deref(),
+            &self.limits,
+        );
+        // 模块协议在这里走 stdin/stdout；stderr 是日志通道（宿主转发）。
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        // 最小环境：不继承宿主环境，仅透传 PATH（可执行查找 / 模块自身依赖）；
-        // 其余变量经 `with_env` 显式声明，不额外泄漏。
-        cmd.env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
-        for (key, value) in &self.env {
-            cmd.env(key, value);
-        }
-        if let Some(cwd) = &self.cwd {
-            cmd.current_dir(cwd);
-        }
-        #[cfg(unix)]
-        cmd.process_group(0); // 独立进程组：shutdown 超时强杀 / 整组清理的前提。
-        #[cfg(unix)]
-        if !self.limits.is_empty() {
-            let limits = self.limits;
-            // SAFETY: `pre_exec` 的闭包在 fork 之后、exec 之前运行，只允许
-            // 异步信号安全的操作。这里只调 `setrlimit`（POSIX 允许在
-            // fork 与 exec 之间调用），不分配内存、不取锁、不碰 Rust 运行时。
-            unsafe {
-                cmd.pre_exec(move || apply_limits(&limits));
-            }
-        }
+            .stderr(Stdio::piped());
         cmd
     }
+}
+
+/// 组装一个模块子进程的命令行（**运输层无关**的那部分）。
+///
+/// 三种需要 spawn 的形态（[`StdioTransport`]、[`crate::socket::SocketTransport`]，
+/// 以及将来的 named-pipe）必须共用这一份，否则"同一个模块换个运输层就漏了
+/// 环境变量 / 少了进程组 / 限额没生效"这类差异没人解释得清。
+///
+/// 这里只做共性：可执行路径 + 参数 + **最小环境**（只透传 `PATH`）+ 独立进程组
+/// + 工作目录 + 资源限额 + `kill_on_drop`。stdio 重定向归各自的调用方设——
+/// stdio 要用管道讲帧，socket 形态必须把 stdout 留给模块自己（它可能同时在做
+/// MCP server）。
+pub(crate) fn module_command(
+    program: &std::path::Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    cwd: Option<&std::path::Path>,
+    limits: &ResourceLimits,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args).kill_on_drop(true);
+    // 最小环境：不继承宿主环境，仅透传 PATH（可执行查找 / 模块自身依赖）；
+    // 其余变量经 `with_env` 显式声明，不额外泄漏。
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0); // 独立进程组：shutdown 超时强杀 / 整组清理的前提。
+    #[cfg(unix)]
+    if !limits.is_empty() {
+        let limits = *limits;
+        // SAFETY: `pre_exec` 的闭包在 fork 之后、exec 之前运行，只允许
+        // 异步信号安全的操作。这里只调 `setrlimit`（POSIX 允许在
+        // fork 与 exec 之间调用），不分配内存、不取锁、不碰 Rust 运行时。
+        unsafe {
+            cmd.pre_exec(move || apply_limits(&limits));
+        }
+    }
+    cmd
 }
 
 /// 在子进程里落地限额（`fork` 后、`exec` 前；只做 `setrlimit`）。

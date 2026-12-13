@@ -25,6 +25,7 @@ pub mod dylib;
 mod frames;
 pub mod host_service;
 pub mod inproc;
+pub mod socket;
 pub mod stdio;
 pub mod supervisor;
 pub mod transport;
@@ -38,6 +39,7 @@ pub use bootstrap::{
 pub use dylib::{DylibConnection, DylibTransport};
 pub use host_service::{AsyncHostService, CallContext, HostService, HostServiceRegistry};
 pub use inproc::{InprocIo, InprocModule, InprocTransport};
+pub use socket::{SocketConnection, SocketTransport};
 pub use stdio::{StdioConnection, StdioTransport};
 pub use supervisor::{ModuleHandle, ModuleState, ModuleSupervisor, RestartPolicy};
 pub use transport::{ModuleConnection, ModuleSpec, Transport, TransportError};

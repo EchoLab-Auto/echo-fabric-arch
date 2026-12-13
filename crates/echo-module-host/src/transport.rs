@@ -21,6 +21,12 @@ pub struct ModuleSpec {
     pub module_id: String,
     /// 模块配置（Hello.config 原样透传）。
     pub config: Value,
+    /// 握手总超时覆盖（`None` = 用宿主的默认值 `HANDSHAKE_TIMEOUT`）。
+    ///
+    /// 由 `modules.toml` 的 `handshake_timeout_ms` 逐条配置。放在 spec 而不是
+    /// 宿主全局：慢的只是个别模块（要连外部后端），把全局值调大等于让**每个**
+    /// 真挂掉的模块都多耗那么久才被判失败。
+    pub handshake_timeout: Option<std::time::Duration>,
 }
 
 /// 运输层 / 连接错误。

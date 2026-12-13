@@ -40,6 +40,7 @@ fn spec() -> ModuleSpec {
     ModuleSpec {
         module_id: "bounded-test".to_string(),
         config: json!({"generation": 1}),
+        handshake_timeout: None,
     }
 }
 

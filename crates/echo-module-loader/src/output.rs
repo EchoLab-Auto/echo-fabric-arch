@@ -75,6 +75,17 @@ fn render_entry(entry: &ModuleEntry) -> String {
             row.insert("limits".to_owned(), toml::Value::Table(table));
         }
     }
+    // socket 路径（`kind = "socket"`）：只在有值时渲染。
+    if let Some(socket) = &entry.socket {
+        row.insert("socket".to_owned(), toml::Value::String(socket.clone()));
+    }
+    // 握手超时（可选）：只在显式配置时渲染——它是覆盖默认值，不是常态。
+    if let Some(ms) = entry.handshake_timeout_ms {
+        row.insert(
+            "handshake_timeout_ms".to_owned(),
+            toml::Value::Integer(ms as i64),
+        );
+    }
     row.insert("enabled".to_owned(), toml::Value::Boolean(entry.enabled));
     if !entry.requires.is_empty() {
         row.insert(

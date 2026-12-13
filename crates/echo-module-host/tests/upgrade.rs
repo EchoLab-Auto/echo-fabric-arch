@@ -35,6 +35,7 @@ fn spec(config: Value) -> ModuleSpec {
     ModuleSpec {
         module_id: "upgrade-test".to_string(),
         config,
+        handshake_timeout: None,
     }
 }
 

@@ -46,6 +46,8 @@ fn entry(id: &str, kind: EntryKind, enabled: bool) -> ModuleEntry {
         requires: vec![],
         config: json!({}),
         limits: None,
+        handshake_timeout_ms: None,
+        socket: None,
         layer: 0,
         layer_source: "test.toml".to_string(),
     }
@@ -60,6 +62,8 @@ fn spec(module_id: &str, command: &str) -> LaunchSpec {
         env: BTreeMap::new(),
         config: json!({}),
         limits: None,
+        handshake_timeout: None,
+        socket: None,
     }
 }
 

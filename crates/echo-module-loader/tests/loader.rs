@@ -892,3 +892,53 @@ enabled = false
     assert_eq!(entry(&tree, "echo-agent.tools").name, "echo-agent.tools");
     assert!(!entry(&tree, "echo-agent.tools").enabled);
 }
+
+// ── 握手超时（`handshake_timeout_ms`）─────────────────────────────────────
+
+/// 逐模块握手超时：写了就解析进来，没写就是 `None`（用宿主默认值）。
+#[test]
+fn handshake_timeout_parses_and_defaults_to_none() {
+    let dir = TempDir::new("handshake-timeout");
+    let profile = dir.write(
+        "modules.toml",
+        r#"
+[[module]]
+id = "slow"
+kind = "stdio"
+name = "slow"
+command = "/bin/slow"
+handshake_timeout_ms = 15000
+
+[[module]]
+id = "normal"
+kind = "stdio"
+name = "normal"
+command = "/bin/normal"
+"#,
+    );
+    let tree = load(&profile).expect("load");
+    assert_eq!(tree.entries[0].handshake_timeout_ms, Some(15000));
+    assert_eq!(tree.entries[1].handshake_timeout_ms, None);
+}
+
+/// `0` = 显式"用默认"，不是"立刻超时"。
+///
+/// 这个语义值得单独锁住：`0` 很容易被实现成 `Duration::from_millis(0)`，
+/// 那会让模块**永远起不来**，而从配置上看不出任何异常。
+#[test]
+fn zero_handshake_timeout_means_default() {
+    let dir = TempDir::new("handshake-timeout-zero");
+    let profile = dir.write(
+        "modules.toml",
+        r#"
+[[module]]
+id = "ext"
+kind = "stdio"
+name = "ext"
+command = "/bin/ext"
+handshake_timeout_ms = 0
+"#,
+    );
+    let tree = load(&profile).expect("load");
+    assert_eq!(tree.entries[0].handshake_timeout_ms, None);
+}

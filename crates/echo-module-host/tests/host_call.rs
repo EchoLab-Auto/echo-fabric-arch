@@ -178,6 +178,7 @@ fn spec() -> ModuleSpec {
     ModuleSpec {
         module_id: "host-call-module".to_string(),
         config: json!({}),
+        handshake_timeout: None,
     }
 }
 

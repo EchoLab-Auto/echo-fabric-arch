@@ -41,6 +41,7 @@ fn spec() -> ModuleSpec {
     ModuleSpec {
         module_id: "stdio-test".to_string(),
         config: json!({"k": 1}),
+        handshake_timeout: None,
     }
 }
 
@@ -367,4 +368,164 @@ async fn j_shutdown_timeout_kills_child() {
     conn.shutdown(Duration::from_secs(1))
         .await
         .expect("second shutdown should be ok");
+}
+
+/// 11. 逐模块握手超时（`ModuleSpec::handshake_timeout`）：同一个慢对端，
+///     收紧后判超时、放宽后挂上。
+///
+/// 两条断言必须成对：只测"放宽后成功"证明不了限制真的存在，只测"收紧后
+/// 失败"也证明不了配置被读到。
+#[tokio::test]
+async fn k_per_module_handshake_timeout_rejects_slow_peer() {
+    let slow = peer().with_args(["--handshake-delay-ms", "700"]);
+    let mut tight = spec();
+    tight.handshake_timeout = Some(Duration::from_millis(200));
+
+    let supervisor = ModuleSupervisor::new();
+    let t0 = Instant::now();
+    let error = match supervisor.start(tight, Box::new(slow)).await {
+        Ok(handle) => panic!("handshake must time out, got state {:?}", handle.state()),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(error, TransportError::Timeout),
+        "expected Timeout, got {error:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(700),
+        "超时应在对端应答之前触发，实际 {:?}",
+        t0.elapsed()
+    );
+}
+
+/// 12. 同一个慢对端（700ms 应答），放开超时后照常挂上——证明失败原因确实是
+///     超时值而不是对端本身有问题。
+#[tokio::test]
+async fn l_per_module_handshake_timeout_accepts_slow_peer_when_raised() {
+    let slow = peer().with_args(["--handshake-delay-ms", "700"]);
+    let mut wide = spec();
+    wide.handshake_timeout = Some(Duration::from_millis(3000));
+
+    let supervisor = ModuleSupervisor::new();
+    let handle = supervisor
+        .start(wide, Box::new(slow))
+        .await
+        .expect("放宽后应当握手成功");
+    assert_eq!(handle.state(), ModuleState::Ready);
+    assert!(
+        !handle.contributions().is_empty(),
+        "Register 应已到达（工具表来自同一次握手）"
+    );
+}
+
+/// 13. 不配超时 = 默认值（5 秒），700ms 的慢对端照常挂上——证明新字段是
+///     "可选覆盖"，不是"必须配"。
+#[tokio::test]
+async fn m_default_handshake_timeout_unchanged() {
+    let slow = peer().with_args(["--handshake-delay-ms", "700"]);
+    let supervisor = ModuleSupervisor::new();
+    let handle = supervisor
+        .start(spec(), Box::new(slow))
+        .await
+        .expect("默认 5 秒超时下 700ms 应答应成功");
+    assert_eq!(handle.state(), ModuleState::Ready);
+}
+
+/// 14. 宿主 → 模块事件投递：订阅了 `peer/ping` 的模块收到 `Event` 帧，
+///     并回一条 `Emit`——证明帧真的穿过了进程边界，不是只到 SDK 就丢了。
+#[tokio::test]
+async fn n_host_event_reaches_subscribed_stdio_module() {
+    let transport = peer().with_args(["--subscribe-events"]);
+    let handle = start_module(transport).await;
+
+    assert!(handle.wants_event("peer/ping"), "订阅声明应随 Register 到达");
+    assert!(!handle.wants_event("other"), "没订阅的名字不该判为想收");
+
+    assert!(
+        handle
+            .send_event(EventNotification {
+                event: "peer/ping".to_string(),
+                payload: json!({ "n": 7 }),
+            })
+            .await,
+        "订阅过的事件应当投出去"
+    );
+
+    let ok = wait_for(Duration::from_secs(2), || !handle.take_events().is_empty()).await;
+    assert!(ok, "模块应在收到事件后回 Emit");
+}
+
+/// 15. 没订阅就不发：`send_event` 返回 false，且模块不会收到任何帧。
+#[tokio::test]
+async fn o_host_event_is_not_sent_without_subscription() {
+    let handle = start_module(peer()).await;
+    assert!(!handle.wants_event("peer/ping"));
+    assert!(
+        !handle
+            .send_event(EventNotification {
+                event: "peer/ping".to_string(),
+                payload: json!({}),
+            })
+            .await,
+        "未订阅的事件不该投递"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        handle.take_events().is_empty(),
+        "未订阅时模块不该有任何回音"
+    );
+}
+
+/// 16. 热路径版本 `try_send_event`：同步返回、投递任务负责写，事件照样到达。
+#[tokio::test]
+async fn p_try_send_event_is_non_blocking_and_delivered() {
+    let handle = start_module(peer().with_args(["--subscribe-events"])).await;
+    assert!(
+        handle.try_send_event(EventNotification {
+            event: "peer/ping".to_string(),
+            payload: json!({ "via": "try_send" }),
+        }),
+        "订阅过的事件应进队列"
+    );
+    let ok = wait_for(Duration::from_secs(2), || !handle.take_events().is_empty()).await;
+    assert!(ok, "投递任务应把队列里的事件写出去");
+    assert_eq!(handle.dropped_host_events(), 0, "正常路径不该有丢弃");
+}
+
+/// 17. 队列满时的背压语义：丢新 + 计数，绝不阻塞调用方。
+///
+/// 对端 `--no-stdin-read` 在握手后停止读 stdin，投递任务会卡在管道写满上；
+/// 之后灌入远超队列容量的事件，`try_send_event` 必须立刻返回而非挂住。
+#[tokio::test]
+async fn q_try_send_event_drops_new_when_queue_is_full() {
+    let handle = start_module(peer().with_args([
+        "--subscribe-events",
+        "--no-stdin-read",
+    ]))
+    .await;
+
+    let start = Instant::now();
+    let mut accepted = 0;
+    for index in 0..4000 {
+        if handle.try_send_event(EventNotification {
+            event: "peer/ping".to_string(),
+            payload: json!({ "i": index, "padding": "x".repeat(512) }),
+        }) {
+            accepted += 1;
+        }
+    }
+    // 4000 条 512B 事件远大于 64KiB 管道 + 256 容量，必然有丢弃。
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "try_send_event 不得阻塞调用方，实际 {:?}",
+        start.elapsed()
+    );
+    assert!(
+        accepted < 4000,
+        "队列必然满过（否则背压用例没测到东西）"
+    );
+    assert!(
+        handle.dropped_host_events() > 0,
+        "丢弃要可观测"
+    );
 }

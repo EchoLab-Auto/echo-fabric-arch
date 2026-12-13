@@ -114,6 +114,7 @@ fn spec() -> ModuleSpec {
     ModuleSpec {
         module_id: "ext.widget".to_string(),
         config: serde_json::json!({}),
+        handshake_timeout: None,
     }
 }
 

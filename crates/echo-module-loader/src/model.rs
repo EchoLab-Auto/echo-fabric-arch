@@ -18,14 +18,28 @@ pub enum EntryKind {
     Dylib,
     /// WebAssembly module (experimental track).
     Wasm,
+    /// Standalone process, but the frame protocol travels over a **unix socket
+    /// the module itself listens on** instead of stdin/stdout.
+    ///
+    /// 为什么需要它：stdio 是独占的，一个进程同时只能对宿主说一种协议。模块
+    /// 协议（长度前缀 + JSON）与 MCP 的 stdio（按行 JSON-RPC）写进同一个
+    /// stdout 会互相污染，于是"既做 EchoAgent 模块、又做 MCP server"只能拆成
+    /// 两个进程。socket 形态把**传输**与**协议**解耦：帧协议走 socket，stdout
+    /// 留给别的协议。
+    ///
+    /// 配置上必须给 `socket`：`command` 可有可无——
+    /// - 有 `command`：宿主先 spawn，再连它刚 listen 的 socket；
+    /// - 无 `command`：只连**已在运行**的进程（模块先起、宿主后起的场景）。
+    Socket,
 }
 
 impl EntryKind {
-    /// Lowercase config spelling (`builtin` / `stdio` / `dylib` / `wasm`).
+    /// Lowercase config spelling (`builtin` / `stdio` / `socket` / `dylib` / `wasm`).
     pub fn as_str(self) -> &'static str {
         match self {
             EntryKind::Builtin => "builtin",
             EntryKind::Stdio => "stdio",
+            EntryKind::Socket => "socket",
             EntryKind::Dylib => "dylib",
             EntryKind::Wasm => "wasm",
         }
@@ -43,7 +57,8 @@ pub struct ModuleEntry {
     pub id: String,
     /// Launch mechanism.
     pub kind: EntryKind,
-    /// For `builtin`: the module id to mount; for `stdio`: the executable name.
+    /// For `builtin`: the module id to mount; for `stdio` / `socket`（spawn 模式）：
+    /// 可执行文件名。
     pub name: String,
     /// Launch artifact path: an executable for `stdio`, a `.so` for `dylib`.
     /// Required (non-empty) for both; ignored by `builtin` / `wasm`.
@@ -67,6 +82,23 @@ pub struct ModuleEntry {
     ///
     /// 只对 `kind = "stdio"` 有意义（进程内实现没有独立进程可限）。
     pub limits: Option<ModuleLimits>,
+    /// 握手总超时（毫秒；`None` = 用宿主的默认值）。
+    ///
+    /// 覆盖的是 **Hello → Welcome → Register → Ready** 整段。默认 5 秒对
+    /// "进程起来、协议对得上"够用，但对**能力发现**不够——模块可能要先连
+    /// 后端（WebSocket / 第三方 MCP server）才知道自己有哪些工具，而那段
+    /// 时间取决于外部系统，不取决于传输层。
+    ///
+    /// 只对 `kind = "stdio"` / `kind = "dylib"` 有意义（`builtin` 编进宿主，
+    /// 没有握手）。
+    pub handshake_timeout_ms: Option<u64>,
+    /// unix socket 路径（`kind = "socket"` 必填；其它形态忽略）。
+    ///
+    /// 由**模块自己** `bind` + `listen`，宿主只负责 `connect`（带重试：
+    /// socket 文件从进程启动到 listen 就绪之间有一段空窗）。宿主不创建、不
+    /// 清理它——清 stale socket 等于替模块判断"那个文件是废弃的"，可能踩到
+    /// 另一个正在启动的实例。
+    pub socket: Option<String>,
 }
 
 /// 子进程资源限额（`[module.limits]`）。

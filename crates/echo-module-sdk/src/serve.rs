@@ -381,8 +381,13 @@ where
                 tasks.abort_all();
                 break;
             }
-            HostToModule::Event(_) => {
-                // 未订阅的事件：忽略（SDK 暂不提供事件钩子）。
+            HostToModule::Event(event) => {
+                // 并发处理：事件是观察通道，长耗时的 on_event 不能挡住
+                // Invoke / Cancel / Drain 的读取（与 invoke 同一条纪律）。
+                let handler = Arc::clone(&handler);
+                tasks.spawn(async move {
+                    handler.on_event(event).await;
+                });
             }
             HostToModule::Hello(_) => {
                 tracing::warn!("ignoring duplicate Hello");

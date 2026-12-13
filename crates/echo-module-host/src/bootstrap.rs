@@ -29,6 +29,7 @@ use serde_json::Value;
 use echo_module_loader::{EntryKind, LoadedTree};
 
 use crate::dylib::DylibTransport;
+use crate::socket::SocketTransport;
 use crate::stdio::{ResourceLimits, StdioTransport};
 use crate::supervisor::{ModuleHandle, ModuleSupervisor};
 use crate::transport::{ModuleSpec, Transport};
@@ -40,6 +41,9 @@ pub enum LaunchKind {
     Stdio,
     /// 动态库（`serve_fd_blocking`）：独立产物**且**同进程，没有崩溃隔离。
     Dylib,
+    /// 独立进程 + **模块自己 listen 的 unix socket**（帧协议走 socket，
+    /// stdout 留给模块自己讲别的协议，例如 MCP）。
+    Socket,
 }
 
 /// 一个可启动的外部模块实例（由 `modules.toml` 的一个条目翻译而来）。
@@ -49,8 +53,11 @@ pub struct LaunchSpec {
     pub module_id: String,
     /// 运输层形态（由 `kind` 决定）。
     pub kind: LaunchKind,
-    /// 启动产物路径：stdio 是可执行文件，dylib 是 `.so`（loader 已校验非空）。
+    /// 启动产物路径：stdio 是可执行文件，dylib 是 `.so`，socket 形态是
+    /// **可选**的（空串 = 只连已在运行的进程）。
     pub command: String,
+    /// unix socket 路径（`kind = "socket"` 必有；其它形态为空）。
+    pub socket: Option<String>,
     /// 追加命令行参数。
     pub args: Vec<String>,
     /// 注入子进程的环境变量（宿主环境默认不继承，仅透传 `PATH`）。
@@ -59,6 +66,8 @@ pub struct LaunchSpec {
     pub config: Value,
     /// 子进程资源限额（`modules.toml` 的 `[module.limits]`；None = 不限制）。
     pub limits: Option<echo_module_loader::ModuleLimits>,
+    /// 握手总超时覆盖（`modules.toml` 的 `handshake_timeout_ms`；None = 默认）。
+    pub handshake_timeout: Option<std::time::Duration>,
 }
 
 /// 从合成树中筛选可启动的外部模块实例（`stdio` 与 `dylib`）。
@@ -79,12 +88,21 @@ pub fn launch_specs(tree: &LoadedTree) -> (Vec<LaunchSpec>, Vec<String>) {
         let kind = match entry.kind {
             EntryKind::Stdio => LaunchKind::Stdio,
             EntryKind::Dylib => LaunchKind::Dylib,
+            EntryKind::Socket => LaunchKind::Socket,
             other => {
                 skipped.push(format!("{}: kind {} skipped", entry.id, other.as_str()));
                 continue;
             }
         };
-        let Some(command) = entry.command.as_deref().filter(|c| !c.trim().is_empty()) else {
+        // socket 形态的 `command` 是可选的（不填 = 只连已有进程）；其余形态
+        // 仍然必须有产物路径。
+        let command_required = !matches!(entry.kind, EntryKind::Socket);
+        let command = entry
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let Some(command) = command.or(if command_required { None } else { Some("") }) else {
             // 防御性分支：loader 校验过的树不会走到这里。
             skipped.push(format!(
                 "{}: {} without command skipped",
@@ -97,10 +115,15 @@ pub fn launch_specs(tree: &LoadedTree) -> (Vec<LaunchSpec>, Vec<String>) {
             module_id: entry.id.clone(),
             kind,
             command: command.to_string(),
+            socket: entry.socket.clone(),
             args: entry.args.clone(),
             env: entry.env.clone(),
             config: entry.config.clone(),
             limits: entry.limits,
+            handshake_timeout: entry
+                .handshake_timeout_ms
+                .filter(|ms| *ms > 0)
+                .map(std::time::Duration::from_millis),
         });
     }
     (specs, skipped)
@@ -156,6 +179,7 @@ pub async fn start_modules(
         let module_spec = ModuleSpec {
             module_id: spec.module_id.clone(),
             config: spec.config.clone(),
+            handshake_timeout: spec.handshake_timeout,
         };
         let transport: Box<dyn Transport> = match spec.kind {
             LaunchKind::Stdio => {
@@ -165,6 +189,28 @@ pub async fn start_modules(
                 }
                 if let Some(limits) = spec.limits {
                     transport = transport.with_limits(resource_limits(limits));
+                }
+                Box::new(transport)
+            }
+            LaunchKind::Socket => {
+                // `command` 为空 = 只连已有进程（模块先起、宿主后起）。
+                let socket = spec.socket.clone().unwrap_or_default();
+                let mut transport = if spec.command.trim().is_empty() {
+                    SocketTransport::connect(&socket)
+                } else {
+                    let spawned =
+                        SocketTransport::spawn(&socket, &spec.command).with_args(&spec.args);
+                    spec.env.iter().fold(spawned, |transport, (key, value)| {
+                        transport.with_env(key, value)
+                    })
+                };
+                if let Some(limits) = spec.limits {
+                    transport = transport.with_limits(resource_limits(limits));
+                }
+                if let Some(timeout) = spec.handshake_timeout {
+                    // 连接重试窗口与握手预算同源：一个慢模块的"起来"和"应答"
+                    // 不该各有一套硬编码等待。
+                    transport = transport.with_connect_budget(timeout);
                 }
                 Box::new(transport)
             }

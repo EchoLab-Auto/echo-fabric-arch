@@ -72,6 +72,7 @@ fn spec(config: Value) -> ModuleSpec {
     ModuleSpec {
         module_id: "dylib-peer".to_string(),
         config,
+        handshake_timeout: None,
     }
 }
 

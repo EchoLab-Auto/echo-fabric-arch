@@ -28,6 +28,7 @@ fn spec() -> ModuleSpec {
     ModuleSpec {
         module_id: "recovery-test".to_string(),
         config: json!({"generation": 1}),
+        handshake_timeout: None,
     }
 }
 

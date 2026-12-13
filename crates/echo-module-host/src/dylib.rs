@@ -257,35 +257,48 @@ pub struct DylibConnection {
 }
 
 /// 写状态：与 stdio 同构，只是对端是 socket 而不是子进程管道。
-struct WriteState {
+pub(crate) struct WriteState {
     /// `None` = shutdown 已关闭该方向。
-    stream: Option<OwnedWriteHalf>,
+    pub(crate) stream: Option<OwnedWriteHalf>,
     /// 当前帧（4 字节 LE 长度前缀 + JSON 帧体）；空 = 没有半帧残留。
-    frame: Vec<u8>,
+    pub(crate) frame: Vec<u8>,
     /// 已写出的字节数。
-    offset: usize,
+    pub(crate) offset: usize,
     /// 写方向已损坏（某帧写到一半失败）：之后所有 `send` 直接 `Closed`。
-    broken: bool,
+    pub(crate) broken: bool,
 }
 
 /// 读状态。
-struct ReadState {
-    stream: OwnedReadHalf,
+pub(crate) struct ReadState {
+    pub(crate) stream: OwnedReadHalf,
     /// 帧解码的持久缓冲：跨 `recv` 调用保留，取消不会丢字节。
-    buf: Vec<u8>,
+    pub(crate) buf: Vec<u8>,
     /// 长度前缀超限后帧边界不可信；置位后所有 `recv` 直接报协议错误。
-    poisoned: bool,
+    pub(crate) poisoned: bool,
 }
 
-impl DylibConnection {
+impl ReadState {
+    /// 新建一份读状态（`crate::socket` 建连后直接用它，避免抄一遍帧循环）。
+    pub(crate) fn new(stream: OwnedReadHalf) -> Self {
+        Self { stream, buf: Vec::new(), poisoned: false }
+    }
+}
+
+impl WriteState {
+    /// 新建一份写状态（理由同 [`ReadState::new`]）。
+    pub(crate) fn new(stream: OwnedWriteHalf) -> Self {
+        Self { stream: Some(stream), frame: Vec::new(), offset: 0, broken: false }
+    }
+}
+
+impl ReadState {
     /// 读一帧（**取消安全**：进度留在 `buf` 里，future 被丢弃不损坏流）。
-    async fn read_frame(&self) -> Result<ModuleToHost, TransportError> {
-        let mut guard = self.reader.lock().await;
+    pub(crate) async fn read_frame(&mut self) -> Result<ModuleToHost, TransportError> {
         let ReadState {
             stream,
             buf,
             poisoned,
-        } = &mut *guard;
+        } = self;
         if *poisoned {
             return Err(TransportError::Protocol(
                 "frame stream is unusable after a protocol error".to_string(),
@@ -321,31 +334,52 @@ impl DylibConnection {
         }
     }
 
+}
+
+impl WriteState {
     /// 写一帧（**取消安全**：先补完上次残留的半帧再写新帧）。
-    async fn write_frame(&self, msg: &HostToModule) -> Result<(), TransportError> {
+    pub(crate) async fn write_frame(&mut self, msg: &HostToModule) -> Result<(), TransportError> {
         let frame = frames::encode(msg)?;
 
-        let mut guard = self.writer.lock().await;
-        if guard.broken || guard.stream.is_none() {
+        if self.broken || self.stream.is_none() {
             return Err(TransportError::Closed);
         }
 
-        write_pending(&mut guard).await?;
-        guard.frame = frame;
-        guard.offset = 0;
-        write_pending(&mut guard).await?;
-        guard.frame.clear();
-        guard.offset = 0;
+        write_pending(self).await?;
+        self.frame = frame;
+        self.offset = 0;
+        write_pending(self).await?;
+        self.frame.clear();
+        self.offset = 0;
 
-        match guard.stream.as_mut() {
+        match self.stream.as_mut() {
             Some(stream) => stream.flush().await.map_err(map_write_error),
             None => Err(TransportError::Closed),
         }
     }
+
+    /// 有界地关掉写方向（`SHUT_WR`）：模块读到 EOF 后自行退出。
+    ///
+    /// 返回 `false` = 写方向本来就有半帧残留（帧边界已不可信），此时**不**
+    /// 尝试优雅关闭，直接封死——把半帧补完再关，模块会把残帧当新帧解析。
+    pub(crate) async fn close_write(&mut self, deadline: Duration) -> bool {
+        let damaged = self.broken || (self.offset > 0 && self.offset < self.frame.len());
+        if damaged {
+            self.broken = true;
+            return false;
+        }
+        if let Some(mut stream) = self.stream.take() {
+            // SHUT_WR：模块读到 EOF 后自行退出。失败不影响后续等待。
+            let _ = tokio::time::timeout(deadline, stream.shutdown()).await;
+        }
+        self.frame.clear();
+        self.offset = 0;
+        true
+    }
 }
 
 /// 把 `state.frame[state.offset..]` 全部写进 socket（`Interrupted` 重试）。
-async fn write_pending(state: &mut WriteState) -> Result<(), TransportError> {
+pub(crate) async fn write_pending(state: &mut WriteState) -> Result<(), TransportError> {
     let WriteState {
         stream,
         frame,
@@ -375,11 +409,11 @@ async fn write_pending(state: &mut WriteState) -> Result<(), TransportError> {
 #[async_trait]
 impl ModuleConnection for DylibConnection {
     async fn send(&self, msg: HostToModule) -> Result<(), TransportError> {
-        self.write_frame(&msg).await
+        self.writer.lock().await.write_frame(&msg).await
     }
 
     async fn recv(&self) -> Result<ModuleToHost, TransportError> {
-        self.read_frame().await
+        self.reader.lock().await.read_frame().await
     }
 
     /// 关停（**没有可杀的对象**，见模块文档）：
@@ -401,21 +435,7 @@ impl ModuleConnection for DylibConnection {
         let closed = match tokio::time::timeout(deadline.min(WRITER_LOCK_GRACE), self.writer.lock())
             .await
         {
-            Ok(mut writer) => {
-                let damaged =
-                    writer.broken || (writer.offset > 0 && writer.offset < writer.frame.len());
-                if damaged {
-                    writer.broken = true;
-                } else {
-                    if let Some(mut stream) = writer.stream.take() {
-                        // SHUT_WR：模块读到 EOF 后自行退出。失败不影响后续等待。
-                        let _ = tokio::time::timeout(deadline, stream.shutdown()).await;
-                    }
-                    writer.frame.clear();
-                    writer.offset = 0;
-                }
-                !damaged
-            }
+            Ok(mut writer) => writer.close_write(deadline).await,
             Err(_) => {
                 tracing::warn!(
                     "module socket writer is stuck (peer is not reading); skipping the graceful close"

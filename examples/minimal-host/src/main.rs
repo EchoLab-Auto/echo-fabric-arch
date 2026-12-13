@@ -138,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ModuleSpec {
                 module_id: "demo.greeter".to_string(),
                 config: json!({ "note": "Hello.config 原样透传给模块" }),
+                handshake_timeout: None,
             },
             Box::new(StdioTransport::new(program)),
         )

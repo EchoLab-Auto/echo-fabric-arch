@@ -256,6 +256,7 @@ fn spec() -> ModuleSpec {
     ModuleSpec {
         module_id: "test-module".to_string(),
         config: json!({"k": 1}),
+        handshake_timeout: None,
     }
 }
 

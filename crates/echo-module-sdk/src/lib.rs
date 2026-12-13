@@ -153,6 +153,19 @@ pub trait ModuleHandler: Send + Sync + 'static {
     /// `Drain` 排空通知（随后进程退出；`deadline_ms` 为宿主给定的排空期限）。
     /// 缺省空实现。
     async fn on_drain(&self, _deadline_ms: u64) {}
+
+    /// 收到一条**宿主推来的事件**（已按 `subscribe` 过滤：只有声明过的名字
+    /// 才会到这里）。
+    ///
+    /// 这是"宿主主动推"与"模块自己轮询"的分界：需要外部系统实时通知的模块
+    /// （例如"有人 @ 了我这个 agent"），在这里拿到事件即可，不必把"等"
+    /// 做成一个工具让模型自己去调。订阅声明走
+    /// [`Contribution::Events`](echo_module_api::Contribution::Events)。
+    ///
+    /// 缺省空实现：不订阅的模块收不到任何事件，实现与否都不影响行为。
+    /// 本方法**并发**处理——它不阻塞 `invoke`，`invoke` 也不阻塞它；实现里
+    /// 要长耗时请自行 spawn，否则后续事件会排队。
+    async fn on_event(&self, _event: echo_module_api::EventNotification) {}
 }
 
 /// 一次调用的请求（`Invoke` 消息的模块侧视图）。

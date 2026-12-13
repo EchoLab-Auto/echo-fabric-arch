@@ -4,6 +4,89 @@
 但每一处都记在这里。`PROTOCOL_VERSION` 是**线上契约**版本，与 crate 版本独立
 （判定规则见 [README](./README.md#版本与兼容)）。
 
+## [0.20.0] — 未发布（四项能力：逐模块超时 / 事件投递 / socket 形态 / 事件钩子）
+
+### 新增：`handshake_timeout_ms` —— 逐模块的握手超时
+
+`HANDSHAKE_TIMEOUT` 是硬编码 5 秒，而它盖住的**是两件不同的事**：进程起来
+没有（传输层心跳，5 秒合适），和模块能提供哪些能力（可能要先连外部后端，
+几秒到几十秒）。两件事共用一个超时的后果，是每个慢模块都自己造工具表缓存
+（`agent-module-mcp` 的 `startup_budget_ms = 3500`、清单模块把工具表写死成
+静态表），并且一次超时就让整个模块的工具全消失。
+
+现在 `modules.toml` 可以逐条覆盖：
+
+```toml
+[[module]]
+id = "ext"
+kind = "stdio"
+handshake_timeout_ms = 15000   # 缺省仍是 5000；0 = 用默认
+```
+
+- 超时值存在 `Shared` 里，崩溃重启 / 热替换沿用同一份配置；
+- socket 形态的**连接重试窗口**也用它（"起来"与"应答"不该各有一套硬编码等待）；
+- **无 breaking**：不写这个键 = 行为与之前完全一致。
+
+### 新增：宿主 → 模块的事件投递（`ModuleHandle::send_event` / `try_send_event`）
+
+模块协议的线格式（`HostToModule::Event`）与订阅声明（`Contribution::Events`）
+一直都有，但这条链路缺两头：宿主从不发、SDK 收到就丢。结果是"想收推送"的
+模块只能把接收做成**长轮询**（`wait_events(timeout=60)` 挂住等），响应延迟
+取决于模型想不想调。
+
+补上的部分：
+
+- `ModuleHandle::send_event(event)` —— 等写下去的精确版本；
+- `ModuleHandle::try_send_event(event)` —— **非阻塞**：进有界队列（256）即返回，
+  由投递任务写连接。队列满丢新并计数（`dropped_host_events`），绝不阻塞调用方
+  ——热路径上 `emit` 可能每 token 一次；
+- `ModuleHandle::wants_event(name)` —— 按订阅声明过滤（含 `"*"`）；
+- SDK `ModuleHandler::on_event(event)` —— 新增缺省空方法，**不 breaking**；
+  `serve.rs` 把它 spawn 到独立任务，长耗时的处理器不挡 `invoke`。
+
+只发给声明了订阅的模块；未订阅 / 未就绪 / 写失败对调用方是同一个 `false`
+（事件是观察通道，不是控制通道）。
+
+### 新增：`EntryKind::Socket` —— 独立进程 + 模块自己 listen 的 unix socket
+
+stdio 是**独占**的：一个进程同时只能对宿主说一种协议。模块协议的帧（4 字节
+LE 前缀 + JSON）与 MCP 的 stdio（按行 JSON-RPC）写进同一个 stdout 会互相污染，
+于是"既做 EchoAgent 模块、又做 MCP server"只能拆两个进程。
+
+```toml
+[[module]]
+id = "ext"
+kind = "socket"
+socket = "/run/user/1000/echo-modules/ext.sock"
+command = "/path/to/module"   # 可选：不填 = 只连已在运行的进程
+```
+
+- **帧层零新增**：复用 `dylib` 那套 `WriteState` / `ReadState`（同一份状态机，
+  第二个使用者）；模块侧 `serve_io(handler, read, write)` 本来就传输无关，
+  **模块代码零改动**；
+- 两种就绪约定：宿主先 spawn 再连（带重试），或只连已有进程（模块先起、
+  宿主后起）；
+- 连不上时的错误信息区分"socket 文件存在但连不上"（stale socket）与"文件
+  始终没出现"（路径 / 监听问题）——两种排查方向完全不同；
+- `spawn` 的最小环境 / 进程组 / 资源限额与 stdio **共用同一份** `module_command`
+  （否则同一个模块换个运输层就漏环境变量，那种差异没人解释得清）。
+
+只做 unix（Windows 需要 named pipe，是另一套实现；dylib 本来也只有 unix）。
+
+### 修正：`dylib` 的连接状态机收成可复用件
+
+`WriteState` / `ReadState` / `write_pending` / `close_write` 从 `DylibConnection`
+的私有实现提成 `pub(crate)`，供 socket 形态复用——而不是抄第三份帧状态机
+（stdio 与 dylib 已经各有一份）。
+
+### 测试
+
+- `conformance_stdio` 新增 5 条：逐模块超时（收紧→超时 / 放宽→成功 / 不配→默认）、
+  事件投递（订阅→到达 / 未订阅→不发）、`try_send_event` 非阻塞 + 队列满丢新；
+- 新增 `conformance_socket` 7 条：spawn+连、只连已有、invoke 往返、事件投递、
+  错误信息可读、重试窗口有界、装载期校验必填 `socket`；
+- `loader` 新增 2 条：`handshake_timeout_ms` 解析 / `0 = 默认`。
+
 ## [0.19.2] — 未发布（新增能力：模块主动上报事件）
 
 ### 新增：`HostClient::emit` —— 模块可以主动推事件了

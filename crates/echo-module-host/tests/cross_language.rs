@@ -72,6 +72,7 @@ async fn python_module_speaks_the_protocol() {
             ModuleSpec {
                 module_id: "demo.py-greeter".to_string(),
                 config: json!({ "written_in": "python" }),
+                handshake_timeout: None,
             },
             Box::new(transport),
         )
@@ -161,6 +162,7 @@ exec(compile(src, "module.py", "exec"), {{"__name__": "__main__"}})
             ModuleSpec {
                 module_id: "demo.py-bad".to_string(),
                 config: json!(null),
+                handshake_timeout: None,
             },
             Box::new(transport),
         )
@@ -204,6 +206,7 @@ async fn python_module_frames_parse_with_the_rust_types() {
         .start(ModuleSpec {
             module_id: "demo.py-frames".to_string(),
             config: json!({}),
+            handshake_timeout: None,
         })
         .await
         .expect("transport 应能 spawn 并写入 Hello");

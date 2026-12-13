@@ -44,9 +44,9 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::api::{
-    compatible, Cancel, Contribution, Drain, Hello, HostCallOutcome, HostCallResult, HostToModule,
-    Invoke, InvokeContext, InvokeOutcome, LogLevel, LogRecord, ModuleManifestClaim, ModuleToHost,
-    PROTOCOL_NAME, PROTOCOL_VERSION,
+    compatible, Cancel, Contribution, Drain, EventNotification, Hello, HostCallOutcome,
+    HostCallResult, HostToModule, Invoke, InvokeContext, InvokeOutcome, LogLevel, LogRecord,
+    ModuleManifestClaim, ModuleToHost, PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 use crate::host_service::HostServiceRegistry;
 use crate::transport::{ModuleConnection, ModuleSpec, Transport, TransportError};
@@ -62,6 +62,15 @@ const CONTROL_CAPACITY: usize = 16;
 
 /// 热替换握手失败后，关闭新实例的宽限期（`shutdown` 尽力；超时即强杀）。
 const FAILED_INSTANCE_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// 事件投递队列容量（`ModuleHandle::try_send_event` 的排队上限）。
+///
+/// 满 = 丢新并计数。事件是**观察通道**：宁可让一个慢模块漏掉最新几条，
+/// 也不能让它的队列无限长、最终把宿主撑爆（订阅方不读时 `send` 会一直等）。
+const EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// 单条事件写进连接的预算（投递任务内，防止对端不读时占住写方向）。
+const EVENT_SEND_BUDGET: Duration = Duration::from_secs(2);
 
 /// 「尽力通知取消」的单次发送预算（fire-and-forget 任务内）。
 ///
@@ -294,13 +303,20 @@ impl ModuleSupervisor {
         transport: Box<dyn Transport>,
     ) -> Result<ModuleHandle, TransportError> {
         let (ctl_tx, ctl_rx) = mpsc::channel(CONTROL_CAPACITY);
-        let shared = Arc::new(Shared::new(
+        // 逐实例的握手超时：只对"能力发现慢"的模块放宽，不动全局。
+        let handshake_timeout = spec.handshake_timeout.unwrap_or(HANDSHAKE_TIMEOUT);
+        let (shared, event_rx) = Shared::new(
             spec.module_id.clone(),
+            handshake_timeout,
             self.policy.clone(),
             ctl_tx,
             self.host_services.clone(),
             self.rate.clone(),
-        ));
+        );
+        let shared = Arc::new(shared);
+        // 事件投递任务：从队列取 → 取**当前**连接写帧。跟连接分家，所以热替换 /
+        // 崩溃重启之后自动写向新连接，不需要在切换点重绑。
+        tokio::spawn(event_delivery_loop(Arc::clone(&shared), event_rx));
         let (init_tx, init_rx) = oneshot::channel();
         let task_shared = shared.clone();
         tokio::spawn(async move {
@@ -336,6 +352,66 @@ impl ModuleHandle {
     /// 最近一次 `Register` 的贡献集合（整体替换语义）。
     pub fn contributions(&self) -> Vec<Contribution> {
         self.shared.contributions()
+    }
+
+    /// 向模块投递一条事件（`HostToModule::Event` 帧）。
+    ///
+    /// **只发给声明过订阅的模块**（`Contribution::Events.subscribe`，含 `"*"`）。
+    /// 返回是否真的投了出去；`false` 的三种原因（未订阅 / 未就绪 / 发送失败）
+    /// 对调用方是同一件事——事件是观察通道，不是控制通道，投不进去不该让
+    /// 调用方失败。
+    ///
+    /// 并发语义：本方法只把帧写进连接的写方向（由连接的写任务串行化），
+    /// 不等模块处理完。模块侧 `on_event` 在它自己的任务里跑，长耗时的处理器
+    /// 不会阻塞它的 `invoke`。
+    pub async fn send_event(&self, event: EventNotification) -> bool {
+        if !self.wants_event(&event.event) {
+            return false;
+        }
+        let Some((_generation, conn)) = self.shared.active_conn() else {
+            return false;
+        };
+        conn.send(HostToModule::Event(event)).await.is_ok()
+    }
+
+    /// **非阻塞**发一条事件：进队列即返回，由投递任务写连接。
+    ///
+    /// 热路径用这个（`emit` 可能每 token 一次），`send_event` 是"等写下去"
+    /// 的精确版本，给需要知道结果的调用方。
+    ///
+    /// 返回 `false` = 没投出去：未订阅 / 队列满（丢新，计数可见
+    /// [`Self::dropped_host_events`]）。
+    pub fn try_send_event(&self, event: EventNotification) -> bool {
+        if !self.wants_event(&event.event) {
+            return false;
+        }
+        match self.shared.event_tx.try_send(event) {
+            Ok(()) => true,
+            Err(_) => {
+                // 队列满（模块跟不上）或投递任务已结束。
+                self.shared.record_dropped_host_event();
+                false
+            }
+        }
+    }
+
+    /// 累计因队列满 / 未就绪 / 写失败而丢弃的宿主事件数。
+    pub fn dropped_host_events(&self) -> u64 {
+        self.shared.dropped_host_events()
+    }
+
+    /// 该事件名是否在本模块的订阅声明里（不做投递）。
+    pub fn wants_event(&self, name: &str) -> bool {
+        self.contributions().iter().any(|contribution| {
+            matches!(
+                contribution,
+                Contribution::Events(events)
+                    if events
+                        .subscribe
+                        .iter()
+                        .any(|subscribed| subscribed == name || subscribed == "*")
+            )
+        })
     }
 
     /// 模块自述身份（最近一次 `Register` 携带的 `manifest`）。
@@ -556,7 +632,7 @@ impl ModuleHandle {
         // 句柄侧等待也要有界：新实例握手（`HANDSHAKE_TIMEOUT`）+ 旧实例排空
         // （`timeout`）+ 排队/调度宽限。监督任务自己在这三段里都是有界的，
         // 这个上限只是不让调用方在监督任务出故障时无限挂住。
-        let budget = timeout + HANDSHAKE_TIMEOUT + DRAIN_ACK_GRACE;
+        let budget = timeout + self.shared.handshake_timeout + DRAIN_ACK_GRACE;
         let queued = tokio::time::timeout(
             budget,
             self.shared.ctl.send(Control::Upgrade {
@@ -714,6 +790,11 @@ const MAX_PENDING_EVENTS: usize = 1024;
 /// 监督任务与句柄共享的状态。
 struct Shared {
     module_id: String,
+    /// 握手总超时（本实例；`modules.toml` 的 `handshake_timeout_ms` 或默认值）。
+    ///
+    /// 存在这里而不是每次握手现取：崩溃重启 / 热替换要沿用同一份配置，
+    /// 而这些路径拿不到原始的 `ModuleSpec` 配置层。
+    handshake_timeout: Duration,
     policy: RestartPolicy,
     /// 频率限额 + 三路窗口计数（[`RateMeters`]）。
     rate: RatePolicy,
@@ -740,6 +821,13 @@ struct Shared {
     /// 当前连接 + 它的代际（同一把锁内成对更新，invoke 取到的
     /// `(generation, conn)` 不会一新一旧）。`None` = 未启动 / 重启中 / 已停。
     conn: Mutex<Option<ActiveConn>>,
+    /// 事件投递队列（ 排进来，投递任务取走写连接）。
+    ///
+    /// 热路径不 await 连接写：宿主可能每秒产生上千条事件，而写方向的
+    ///  在对端不读时会长时间阻塞。
+    event_tx: mpsc::Sender<EventNotification>,
+    /// 因为队列满 / 未就绪 / 发送失败而丢掉的事件数（可观测性）。
+    dropped_host_events: AtomicU64,
     /// 控制通道（drain / upgrade 请求）。
     ctl: mpsc::Sender<Control>,
     /// 宿主服务注册表（P2 HostCall 回呼路由）。
@@ -833,13 +921,16 @@ enum Restart {
 impl Shared {
     fn new(
         module_id: String,
+        handshake_timeout: Duration,
         policy: RestartPolicy,
         ctl: mpsc::Sender<Control>,
         host_services: Arc<HostServiceRegistry>,
         rate: RatePolicy,
-    ) -> Self {
-        Self {
+    ) -> (Self, mpsc::Receiver<EventNotification>) {
+        let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let shared = Self {
             module_id,
+            handshake_timeout,
             policy,
             rate,
             rate_meters: Mutex::new(RateMeters::default()),
@@ -854,9 +945,22 @@ impl Shared {
             events: Mutex::new(Vec::new()),
             dropped_events: AtomicU64::new(0),
             conn: Mutex::new(None),
+            event_tx,
+            dropped_host_events: AtomicU64::new(0),
             ctl,
             host_services,
-        }
+        };
+        (shared, event_rx)
+    }
+
+    /// 记一次事件丢弃（队列满 / 未就绪 / 写失败）。
+    fn record_dropped_host_event(&self) {
+        self.dropped_host_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 累计丢弃的事件数（可观测性；面板/诊断可读）。
+    pub fn dropped_host_events(&self) -> u64 {
+        self.dropped_host_events.load(Ordering::Relaxed)
     }
 
     fn state(&self) -> ModuleState {
@@ -1247,6 +1351,39 @@ fn spawn_cancel(conn: &Arc<dyn ModuleConnection>, module_id: &str, call_id: &str
     });
 }
 
+/// 事件投递循环：队列 → 当前连接。
+///
+/// 与监督主循环分开的理由：主循环 `select!` 里控制消息优先，事件频繁
+/// 会让它退化成"一直处理事件"。投递任务只做一件事，慢就丢（有预算）。
+async fn event_delivery_loop(
+    shared: Arc<Shared>,
+    mut rx: mpsc::Receiver<EventNotification>,
+) {
+    while let Some(event) = rx.recv().await {
+        let Some((_generation, conn)) = shared.active_conn() else {
+            // 未就绪 / 重启中：丢这条（事件是观察通道，不补发历史）。
+            shared.record_dropped_host_event();
+            continue;
+        };
+        let sending = tokio::time::timeout(
+            EVENT_SEND_BUDGET,
+            conn.send(HostToModule::Event(event)),
+        )
+        .await;
+        match sending {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(module = %shared.module_id, %error, "host event not delivered");
+                shared.record_dropped_host_event();
+            }
+            Err(_) => {
+                tracing::debug!(module = %shared.module_id, "host event not delivered within budget");
+                shared.record_dropped_host_event();
+            }
+        }
+    }
+}
+
 /// 监督任务主体：握手 → 消息循环（含崩溃重启 / 排空 / 热替换）。
 ///
 /// 循环每轮从 `shared` 取**当前**连接再 `select!`（`biased`：控制消息优先），
@@ -1407,7 +1544,8 @@ async fn start_and_handshake(
     Ok((conn, registered))
 }
 
-/// 握手（Hello → Welcome → Register → Ready），总超时 [`HANDSHAKE_TIMEOUT`]。
+/// 握手（Hello → Welcome → Register → Ready），总超时取 [`Shared::handshake_timeout`]
+/// （`modules.toml` 可逐模块覆盖，缺省 [`HANDSHAKE_TIMEOUT`]）。
 ///
 /// 成功返回新实例注册的贡献（`Register` 未到达时为 `None`），**不**写入
 /// `shared`——由调用方在握手成功后应用（热替换失败时须保持旧贡献集合）。
@@ -1496,7 +1634,7 @@ async fn run_handshake(
         }
     };
 
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+    match tokio::time::timeout(shared.handshake_timeout, handshake).await {
         Ok(res) => res,
         Err(_) => Err(TransportError::Timeout),
     }
@@ -1760,6 +1898,7 @@ async fn upgrade_instance(
     let new_spec = ModuleSpec {
         module_id: spec.module_id.clone(),
         config,
+        handshake_timeout: spec.handshake_timeout,
     };
     tracing::info!(module = %shared.module_id, "upgrade: starting replacement instance");
     let new_conn: Arc<dyn ModuleConnection> = match transport.start(new_spec.clone()).await {
@@ -2090,8 +2229,9 @@ mod tests {
     #[test]
     fn rate_budgets_are_independent_and_counted() {
         let (ctl_tx, _ctl_rx) = mpsc::channel::<Control>(1);
-        let shared = Shared::new(
+        let (shared, _event_rx) = Shared::new(
             "rated".into(),
+            HANDSHAKE_TIMEOUT,
             RestartPolicy::default(),
             ctl_tx,
             Arc::new(HostServiceRegistry::new()),
@@ -2148,8 +2288,9 @@ mod tests {
     #[test]
     fn event_buffer_is_capped_with_drop_count() {
         let (ctl_tx, _ctl_rx) = mpsc::channel::<Control>(1);
-        let shared = Shared::new(
+        let (shared, _event_rx) = Shared::new(
             "test-module".into(),
+            HANDSHAKE_TIMEOUT,
             RestartPolicy::default(),
             ctl_tx,
             Arc::new(HostServiceRegistry::new()),
