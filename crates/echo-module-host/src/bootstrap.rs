@@ -47,7 +47,10 @@ pub enum LaunchKind {
 }
 
 /// 一个可启动的外部模块实例（由 `modules.toml` 的一个条目翻译而来）。
-#[derive(Debug, Clone)]
+///
+/// `PartialEq` 用于[对账](crate::reconcile)：两份 `LaunchSpec` 相等 = 这个
+/// 条目没有变化，对账时原样跳过。
+#[derive(Debug, Clone, PartialEq)]
 pub struct LaunchSpec {
     /// 宿主侧模块实例 id（Hello/Welcome 握手比对；同一棵树内唯一）。
     pub module_id: String,
@@ -167,8 +170,72 @@ fn resource_limits(limits: echo_module_loader::ModuleLimits) -> ResourceLimits {
     }
 }
 
+/// 一份 [`LaunchSpec`] → 握手用的 [`ModuleSpec`]（id + 配置 + 握手超时）。
+pub(crate) fn module_spec(spec: &LaunchSpec) -> ModuleSpec {
+    ModuleSpec {
+        module_id: spec.module_id.clone(),
+        config: spec.config.clone(),
+        handshake_timeout: spec.handshake_timeout,
+    }
+}
+
+/// 一份 [`LaunchSpec`] → 对应的运输层（stdio / socket / dylib）。
+///
+/// 启动与[对账](crate::reconcile)共用这一处构造，避免两套参数各自漂移。
+pub(crate) fn build_transport(spec: &LaunchSpec) -> Box<dyn Transport> {
+    match spec.kind {
+        LaunchKind::Stdio => {
+            let mut transport = StdioTransport::new(&spec.command).with_args(&spec.args);
+            for (key, value) in &spec.env {
+                transport = transport.with_env(key, value);
+            }
+            if let Some(limits) = spec.limits {
+                transport = transport.with_limits(resource_limits(limits));
+            }
+            Box::new(transport)
+        }
+        LaunchKind::Socket => {
+            // `command` 为空 = 只连已有进程（模块先起、宿主后起）。
+            let socket = spec.socket.clone().unwrap_or_default();
+            let mut transport = if spec.command.trim().is_empty() {
+                SocketTransport::connect(&socket)
+            } else {
+                let spawned = SocketTransport::spawn(&socket, &spec.command).with_args(&spec.args);
+                spec.env.iter().fold(spawned, |transport, (key, value)| {
+                    transport.with_env(key, value)
+                })
+            };
+            if let Some(limits) = spec.limits {
+                transport = transport.with_limits(resource_limits(limits));
+            }
+            if let Some(timeout) = spec.handshake_timeout {
+                // 连接重试窗口与握手预算同源：一个慢模块的"起来"和"应答"
+                // 不该各有一套硬编码等待。
+                transport = transport.with_connect_budget(timeout);
+            }
+            Box::new(transport)
+        }
+        LaunchKind::Dylib => {
+            // `args` / `env` / `limits` 对 dylib 无意义：模块不是子进程，没有
+            // 自己的命令行与环境，也没有可施加 rlimit 的独立进程。配置了也
+            // 不报错（同一份配置要能在两种形态间切换），但要说出来——
+            // 静默忽略会让人以为限额生效了。
+            if !spec.args.is_empty() || !spec.env.is_empty() || spec.limits.is_some() {
+                tracing::warn!(
+                    module = %spec.module_id,
+                    "dylib module ignores `args` / `env` / `[module.limits]` (it is not a process)"
+                );
+            }
+            Box::new(DylibTransport::new(&spec.command))
+        }
+    }
+}
+
 /// 逐个启动（best-effort）：`start` 失败记录到 [`StartedModules::errors`]
 /// 并继续启动其余模块。
+///
+/// 一次性启动入口（启动期用）。运行期改配置后的「与期望集看齐」走
+/// [`ModuleSet::reconcile`](crate::reconcile::ModuleSet::reconcile)。
 pub async fn start_modules(
     supervisor: &ModuleSupervisor,
     specs: Vec<LaunchSpec>,
@@ -176,59 +243,10 @@ pub async fn start_modules(
     let mut handles = Vec::new();
     let mut errors = Vec::new();
     for spec in specs {
-        let module_spec = ModuleSpec {
-            module_id: spec.module_id.clone(),
-            config: spec.config.clone(),
-            handshake_timeout: spec.handshake_timeout,
-        };
-        let transport: Box<dyn Transport> = match spec.kind {
-            LaunchKind::Stdio => {
-                let mut transport = StdioTransport::new(&spec.command).with_args(&spec.args);
-                for (key, value) in &spec.env {
-                    transport = transport.with_env(key, value);
-                }
-                if let Some(limits) = spec.limits {
-                    transport = transport.with_limits(resource_limits(limits));
-                }
-                Box::new(transport)
-            }
-            LaunchKind::Socket => {
-                // `command` 为空 = 只连已有进程（模块先起、宿主后起）。
-                let socket = spec.socket.clone().unwrap_or_default();
-                let mut transport = if spec.command.trim().is_empty() {
-                    SocketTransport::connect(&socket)
-                } else {
-                    let spawned =
-                        SocketTransport::spawn(&socket, &spec.command).with_args(&spec.args);
-                    spec.env.iter().fold(spawned, |transport, (key, value)| {
-                        transport.with_env(key, value)
-                    })
-                };
-                if let Some(limits) = spec.limits {
-                    transport = transport.with_limits(resource_limits(limits));
-                }
-                if let Some(timeout) = spec.handshake_timeout {
-                    // 连接重试窗口与握手预算同源：一个慢模块的"起来"和"应答"
-                    // 不该各有一套硬编码等待。
-                    transport = transport.with_connect_budget(timeout);
-                }
-                Box::new(transport)
-            }
-            LaunchKind::Dylib => {
-                // `args` / `env` / `limits` 对 dylib 无意义：模块不是子进程，没有
-                // 自己的命令行与环境，也没有可施加 rlimit 的独立进程。配置了也
-                // 不报错（同一份配置要能在两种形态间切换），但要说出来——
-                // 静默忽略会让人以为限额生效了。
-                if !spec.args.is_empty() || !spec.env.is_empty() || spec.limits.is_some() {
-                    tracing::warn!(
-                        module = %spec.module_id,
-                        "dylib module ignores `args` / `env` / `[module.limits]` (it is not a process)"
-                    );
-                }
-                Box::new(DylibTransport::new(&spec.command))
-            }
-        };
-        match supervisor.start(module_spec, transport).await {
+        match supervisor
+            .start(module_spec(&spec), build_transport(&spec))
+            .await
+        {
             Ok(handle) => {
                 tracing::info!(module = %handle.module_id(), "module started");
                 handles.push(handle);

@@ -94,6 +94,35 @@ pending；`ModuleHandle::in_flight_calls()` 可用于观测。
 而不是「我不管了」。句柄侧还有一层 `deadline + 2s` 的兜底，监督任务自身出故障
 时调用方也不会挂住。
 
+## 对账（运行期改配置）
+
+`bootstrap::start_modules` 只在启动时全量拉一遍，没有「拿新配置回来改现状」
+的入口。`reconcile::ModuleSet` 补上这一半——它与一份期望的 `LaunchSpec`
+列表**对账**：
+
+```rust
+let mut set = ModuleSet::new(ModuleSupervisor::new());
+let report = set.reconcile(desired_specs, &ReconcileOptions::default()).await?;
+```
+
+| 期望 vs 现状 | 动作 | 报告字段 |
+|---|---|---|
+| 期望有、现状没有（或上次启动失败） | 启动 | `started` |
+| 现状有、期望没有 | 排空并移除 | `stopped` |
+| 两边都有、`LaunchSpec` 完全相等 | 跳过 | `unchanged` |
+| 两边都有、只有 `config` 变了 | 热替换（`upgrade`，握手成功才切流量） | `upgraded` |
+| 两边都有、启动形态变了（`kind` / `command` / `socket` / `args` / `env` / `limits` / `handshake_timeout`） | 停旧起新 | `restarted` |
+| 任一步失败 | 记下 `failed`（`action` + 原因），继续其余条目 | `failed` |
+
+- 执行顺序：**先停**（被删的，腾出名字与端口）→ **再重启** → **再启动** →
+  **最后热替换**。单条失败不中断其余条目。
+- 启动失败不是终态：条目留在集合里（`errors()` 可读），**下次对账再试**。
+- 热替换失败保老：旧实例继续服务，生效的 spec 仍是旧的那份，下次对账再试。
+- `ReconcileOptions`：`drain_timeout`（排空期限）、`hot_upgrade_config_changes`
+  （`false` = 只改配置也走停旧起新）、`preserve_contributions`（`true` = 热替换
+  要求贡献集一致，不同就拒——宿主把贡献物化进自己表时用）。
+- 对账串行执行（`&mut self`）：并发调用由调用方串行化。
+
 ## 卸载顺序
 
 1. 该模块名下的**子作用域先卸载**（递归，子先于父）——否则父的服务表先撤，

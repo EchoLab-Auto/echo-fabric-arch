@@ -14,6 +14,9 @@
 //! 领域中立的 Rust 模块机制被整体复用。
 //! - [`bootstrap`]：配置驱动启动封装（[`bootstrap::launch_specs`] /
 //!   [`bootstrap::start_modules`] / [`bootstrap::start_from_file`]）。
+//! - [`reconcile`]：**模块集对账**（[`reconcile::ModuleSet`]）——拿一份期望
+//!   的 [`bootstrap::LaunchSpec`] 列表与当前句柄表比对，算并执行启动 / 停止 /
+//!   热替换 / 重启（运行期改配置后不重启宿主就生效的那一半）。
 //!
 //! 协议契约（冻结）见 [`echo_module_api`]；一致性用例见 `tests/conformance.rs`
 //! （inproc）与 `tests/conformance_stdio.rs`（stdio 子进程）。
@@ -25,6 +28,7 @@ pub mod dylib;
 mod frames;
 pub mod host_service;
 pub mod inproc;
+pub mod reconcile;
 pub mod socket;
 pub mod stdio;
 pub mod supervisor;
@@ -39,6 +43,9 @@ pub use bootstrap::{
 pub use dylib::{DylibConnection, DylibTransport};
 pub use host_service::{AsyncHostService, CallContext, HostService, HostServiceRegistry};
 pub use inproc::{InprocIo, InprocModule, InprocTransport};
+pub use reconcile::{
+    ModuleSet, ReconcileAction, ReconcileFailure, ReconcileOptions, ReconcileReport,
+};
 pub use socket::{SocketConnection, SocketTransport};
 pub use stdio::{StdioConnection, StdioTransport};
 pub use supervisor::{ModuleHandle, ModuleState, ModuleSupervisor, RestartPolicy};

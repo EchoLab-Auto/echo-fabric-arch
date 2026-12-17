@@ -4,6 +4,37 @@
 但每一处都记在这里。`PROTOCOL_VERSION` 是**线上契约**版本，与 crate 版本独立
 （判定规则见 [README](./README.md#版本与兼容)）。
 
+## [0.21.0] — 2026-12-17（模块集对账：运行期改配置不重启宿主）
+
+### 新增：`echo-module-host::reconcile::ModuleSet` —— 模块集对账
+
+此前运行期改配置只能整体重启宿主：`bootstrap::start_modules` 是一次性的
+「全量启动」，没有拿着新配置回来改现状的入口。`ModuleSet` 补上这一半：
+
+```rust
+let mut set = ModuleSet::new(supervisor);
+set.reconcile(desired_specs, &ReconcileOptions::default()).await;
+```
+
+- 把期望的 `Vec<LaunchSpec>` 与当前句柄表比对，逐条算出动作并执行：
+  **启动**（新增 / 上次启动失败的）· **排空并移除**（期望里没有的）·
+  **热替换**（只有 `config` 变了，走 `ModuleHandle::upgrade`，失败保老）·
+  **停旧起新**（启动形态 `kind` / `command` / `socket` / `args` / `env` /
+  `limits` / `handshake_timeout` 变了，或 `hot_upgrade_config_changes = false`）·
+  未变的跳过。
+- 返回 `ReconcileReport`（`started` / `stopped` / `upgraded` / `restarted` /
+  `unchanged` / `failed`，失败逐条带 `ReconcileAction` 与原因）。
+- 执行顺序：先停（腾名字与端口）→ 再重启 → 再启动 → 最后热替换；单条失败
+  不中断其余条目。启动失败的条目留在集合里（`errors()` 可读），**下次对账
+  重试**。
+- `ReconcileOptions { drain_timeout, hot_upgrade_config_changes,
+  preserve_contributions }`：`preserve_contributions = true`（缺省）时热替换
+  要求新实例贡献集与旧的一致（宿主把贡献物化进自己表的场景）。
+- `LaunchSpec` 加 `PartialEq`（对账的「没变就跳过」判据）。
+- 不 breaking：`bootstrap::start_modules` / `start_from_file` 行为不变，只是
+  把「一个 spec → ModuleSpec + 运输层」抽成 `bootstrap::module_spec` /
+  `build_transport` 两处共用。
+
 ## [0.20.0] — 未发布（四项能力：逐模块超时 / 事件投递 / socket 形态 / 事件钩子）
 
 ### 新增：`handshake_timeout_ms` —— 逐模块的握手超时
